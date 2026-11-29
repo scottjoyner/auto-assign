@@ -192,6 +192,25 @@ def get_assignment_control(service: AssignmentService) -> AssignmentControlStore
 
 @app.get("/health", response_model=HealthResponse)
 async def health(service: Annotated[AssignmentService, Depends(get_assignment_service)]):
+    if service is None:
+        # Lifespan degrades to None when build_service() fails at startup.
+        # /health must still answer, so report the dependency outage instead
+        # of dereferencing a missing service below (AttributeError -> HTTP 500).
+        unavailable = {"reachable": False, "reason": "service_unavailable"}
+        return HealthResponse(
+            ok=False,
+            status="degraded",
+            version=__version__,
+            uptime=time.time() - _start_time,
+            deps={name: dict(unavailable) for name in ("assistx", "router", "cache")},
+            scheduler={
+                "enabled": False,
+                "last_tick_at": None,
+                "dispatch_enabled": False,
+                "direct_workers_enabled": False,
+                "control": {},
+            },
+        )
     assistx = await service.assistx.health()
     router = await service.router.health()
     cache = service.cache.health()
