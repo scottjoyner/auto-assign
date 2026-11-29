@@ -192,7 +192,9 @@ class AssignmentService:
             self.cache.enqueue_event(self._decision_event(decision, dry_run=request.dry_run))
 
         scheduler_run_id = f"tick_{uuid4().hex[:12]}"
-        self.last_tick_at = decisions[-1].created_at.isoformat() if decisions else None
+        # Reflect when the tick actually ran, not when a scored decision happened
+        # to be created. An empty tick still ran and must not report "never".
+        self.last_tick_at = utc_now().isoformat()
         expired = self.expire_stale_leases()
         response = SchedulerTickResponse(
             scheduler_run_id=scheduler_run_id,

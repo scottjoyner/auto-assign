@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+
+import pytest
+
 from auto_assign.cache import CacheStore
 from auto_assign.clients import AssistXClient, RouterClient
 from auto_assign.models import (
@@ -17,6 +20,11 @@ from auto_assign.models import (
 from auto_assign.scorer import AssignmentScorer
 from auto_assign.service import AssignmentService
 from auto_assign.settings import Settings
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
 
 
 class FakeAssistXClient(AssistXClient):
@@ -104,6 +112,22 @@ class TestSchedulerTick:
         runs = svc.list_scheduler_runs()
         assert len(runs) == 1
         assert runs[0]["trigger_reason"] == "test"
+
+    @pytest.mark.anyio
+    async def test_scheduler_tick_records_last_tick_even_when_empty(self, tmp_path):
+        svc = make_service(tmp_path)
+
+        async def _empty_backlog(limit: int = 25):
+            return []
+
+        svc.assistx.get_backlog_candidates = _empty_backlog  # type: ignore[method-assign]
+        started_at = utc_now()
+        response = await svc.scheduler_tick(
+            SchedulerTickRequest(dry_run=True, limit=5, reason="test")
+        )
+        assert response.evaluated == 0
+        assert svc.last_tick_at is not None
+        assert datetime.fromisoformat(svc.last_tick_at) >= started_at
 
 
 class TestHeartbeat:
