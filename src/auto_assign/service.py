@@ -437,6 +437,20 @@ class AssignmentService:
             "canonical_source": "neo4j_via_assistx",
         }
 
+    async def _new_dispatch_hold(self) -> str | None:
+        """Admission observation only; canonical atomic claim fencing is separate."""
+        if not self.settings.dispatch_enabled:
+            return "dispatch_disabled"
+        try:
+            if self._control().get("dispatch_allowed") is not True:
+                return "assignment_control_blocked"
+            health = await self.assistx.health()
+            if not isinstance(health, dict) or health.get("reachable") is not True:
+                return "canonical_backend_unavailable"
+        except Exception:
+            return "dispatch_admission_unverified"
+        return None
+
     async def dispatch_tasks(self, dry_run: bool = True, limit: int = 25) -> dict[str, Any]:
         """Materialize executable :Task nodes for recommended decisions.
 
@@ -444,6 +458,10 @@ class AssignmentService:
         creating the actual Task a fleet worker can claim + execute, so backlog
         work actually runs instead of stalling as a notification.
         """
+        if not dry_run:
+            hold = await self._new_dispatch_hold()
+            if hold:
+                return {"dry_run": False, "considered": 0, "created": 0, "failed": 0, "skipped": 0, "dispatch_hold": hold}
         decisions = self.cache.list_assignments(limit=limit)
         created = 0
         failed = 0
@@ -456,7 +474,10 @@ class AssignmentService:
             if not task_id:
                 skipped += 1
                 continue
-            lane = (decision.get("selected_lane") or "local_only").lower()
+            lane = decision.get("selected_lane")
+            if not isinstance(lane, str) or lane not in ("router_model", "free_api", "local_only"):
+                skipped += 1
+                continue
             if not (decision.get("payload") or {}).get("runbook"):
                 # Script-lane decisions have no executable work product since
                 # generic shell execution was removed - materializing them as
@@ -484,6 +505,10 @@ class AssignmentService:
                 )
                 if result.get("created"):
                     created += 1
+                    # LLM workers poll canonical READY tasks themselves.
+                    # Never send their tasks to the script-only RQ path.
+                    if "llm" in caps:
+                        continue
                     # Enqueue immediately so the rq worker can claim + execute.
                     # This was the missing link: tasks were created READY in
                     # Neo4j but never pushed to the RQ queue, so the fleet
@@ -519,6 +544,10 @@ class AssignmentService:
         """
         if not self.settings.dispatch_enabled:
             return {"dry_run": dry_run, "enqueued": 0, "failed": 0, "skipped": 0, "dispatch_disabled": True}
+        if not dry_run:
+            hold = await self._new_dispatch_hold()
+            if hold:
+                return {"dry_run": False, "considered": 0, "enqueued": 0, "failed": 0, "skipped": 0, "dispatch_hold": hold}
         ready = await self.assistx.get_ready_tasks(limit=limit)
         if not ready:
             return {"dry_run": dry_run, "enqueued": 0, "failed": 0, "skipped": 0, "considered": 0}
@@ -548,18 +577,21 @@ class AssignmentService:
         # capabilities=llm and runs them on resident GPU nodes). Enqueuing them
         # to the local RQ worker makes it try to run them without a model and
         # mark them FAILED, starving the fleet. Skip them here.
-        def _is_llm(item: dict) -> bool:
-            caps = item.get("required_capabilities") or []
+        def _rq_eligible(item: dict) -> bool:
+            # Unknown or malformed capability metadata cannot establish
+            # script-lane ownership. Leave it READY for reconciliation.
+            caps = item.get("required_capabilities")
             if isinstance(caps, str):
                 try:
                     caps = json.loads(caps)
-                except Exception:
-                    caps = []
-            return isinstance(caps, list) and "llm" in caps
+                except (ValueError, TypeError):
+                    return False
+            if not isinstance(caps, list) or not caps or any(not isinstance(c, str) or not c or c != c.strip() or c != c.lower() for c in caps):
+                return False
+            return "script" in caps and "llm" not in caps and set(caps) == {"script"}
 
-        llm_skipped = sum(1 for t in ready if _is_llm(t))
-        dispatchable = [t for t in ready if not _is_llm(t)]
-        skipped += llm_skipped
+        dispatchable = [t for t in ready if _rq_eligible(t) and isinstance(t.get("id") or t.get("task_id"), str) and (t.get("id") or t.get("task_id")).strip()]
+        skipped += len(ready) - len(dispatchable)
 
         await asyncio.gather(*(_one(t.get("id") or t.get("task_id")) for t in dispatchable))
         return {"dry_run": False, "considered": len(ready), "enqueued": enqueued, "failed": failed, "skipped": skipped}
